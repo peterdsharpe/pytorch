@@ -14522,6 +14522,47 @@ class TestCudaOptims(TestCase):
         self.assertEqual(weight.grad, torch.full_like(weight, fill_value=1))
 
     @onlyCUDA
+    @optims(
+        [optim for optim in optim_db if "cuda" in optim.supports_fused_on],
+        dtypes=[torch.float32],
+    )
+    def test_grad_scaler_cpu_scale_skips_inf_step(self, device, dtype, optim_info):
+        # A loss scaled on the CPU puts the scale there, so step() and update()
+        # copy found_inf from CUDA to the CPU, where they read it at once.
+        weight = torch.ones((5, 5), device="cuda", requires_grad=True)
+        opt = optim_info.optim_cls([weight], lr=0.1, fused=True)
+        scaler = torch.amp.GradScaler(init_scale=4.0)
+        for inject_inf in (False, True):
+            opt.zero_grad()
+            scaler.scale(weight.sum().cpu()).backward()
+            if inject_inf:
+                weight.grad[0, 0] = float("inf")
+            weight_before = weight.detach().clone()
+            torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay the copies
+            scaler.step(opt)
+            scaler.update()
+        # the inf step was skipped and the scale backed off
+        self.assertEqual(weight, weight_before)
+        self.assertEqual(scaler.get_scale(), 2.0)
+
+    @onlyCUDA
+    def test_grad_scaler_unscale_cpu_grad_with_cuda_scale(self, device):
+        # A loss scaled on CUDA puts the scale there, so unscale_() copies
+        # inv_scale to the CPU for a CPU parameter's gradient, and the CPU
+        # kernel reads it at once. A second scale keeps a stale copy of the
+        # first from passing by chance.
+        for init_scale in (2.0**7, 2.0**5):
+            cpu_weight = torch.ones(5, requires_grad=True)
+            cuda_weight = torch.ones(5, device="cuda", requires_grad=True)
+            opt = torch.optim.SGD([cpu_weight, cuda_weight], lr=0.1)
+            scaler = torch.amp.GradScaler(init_scale=init_scale)
+            scaler.scale((cpu_weight.cuda() * cuda_weight).sum()).backward()
+            torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay the copy
+            scaler.unscale_(opt)
+            self.assertEqual(cpu_weight.grad, torch.ones(5))
+            self.assertEqual(cuda_weight.grad, torch.ones(5, device="cuda"))
+
+    @onlyCUDA
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )

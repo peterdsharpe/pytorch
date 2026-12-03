@@ -17,6 +17,12 @@ if TYPE_CHECKING:
 __all__ = ["OptState", "GradScaler"]
 
 
+def _non_blocking(device: torch.device) -> bool:
+    # A non_blocking copy into CPU memory returns before the data lands, and CPU ops do not
+    # wait for it, so copies to the CPU must block. Copies to accelerators are stream-ordered.
+    return device.type != "cpu"
+
+
 class _MultiDeviceReplicator:
     """Lazily serves copies of a tensor to requested devices.
 
@@ -30,7 +36,9 @@ class _MultiDeviceReplicator:
     def get(self, device: torch.device) -> torch.Tensor:
         retval = self._per_device_tensors.get(device, None)
         if retval is None:
-            retval = self.master.to(device=device, non_blocking=True, copy=True)
+            retval = self.master.to(
+                device=device, non_blocking=_non_blocking(device), copy=True
+            )
             self._per_device_tensors[device] = retval
         return retval
 
@@ -219,7 +227,9 @@ class GradScaler:
             scale = self._scale
             if scale is None:
                 raise AssertionError("_scale should not be None after lazy init")
-            return outputs * scale.to(device=outputs.device, non_blocking=True)
+            return outputs * scale.to(
+                device=outputs.device, non_blocking=_non_blocking(outputs.device)
+            )
 
         # Invoke the more complex machinery only if we're treating multiple outputs.
         stash: list[
@@ -455,7 +465,9 @@ class GradScaler:
                     torch.Tensor,
                     sum(
                         [
-                            t.to(scaler.device, non_blocking=True)
+                            t.to(
+                                scaler.device, non_blocking=_non_blocking(scaler.device)
+                            )
                             for t in optimizer_state["found_inf_per_device"].values()
                         ]
                     ),
@@ -538,7 +550,9 @@ class GradScaler:
             # Consume shared inf/nan data collected from optimizers to update the scale.
             # If all found_inf tensors are on the same device as self._scale, this operation is asynchronous.
             found_infs = [
-                found_inf.to(device=_scale.device, non_blocking=True)
+                found_inf.to(
+                    device=_scale.device, non_blocking=_non_blocking(_scale.device)
+                )
                 for state in self._per_optimizer_states.values()
                 for found_inf in state["found_inf_per_device"].values()
             ]
