@@ -16032,7 +16032,7 @@ class TestCudaOptims(TestCase):
     def test_grad_scaler_cuda_scale_with_cpu_param(self, device):
         # A loss scaled on CUDA puts the scale there, so step() copies inv_scale
         # and found_inf to the CPU to unscale a CPU parameter's gradient. The CPU
-        # kernel reads both and writes found_inf at once.
+        # kernel reads inv_scale and may write found_inf at once.
         cpu_weight = torch.ones(5, requires_grad=True)
         cuda_weight = torch.ones(5, device="cuda", requires_grad=True)
         opt = torch.optim.SGD([cpu_weight, cuda_weight], lr=0.1)
