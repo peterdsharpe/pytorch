@@ -18,8 +18,9 @@ __all__ = ["OptState", "GradScaler"]
 
 
 def _non_blocking(device: torch.device) -> bool:
-    # A non_blocking copy into CPU memory returns before the data lands, and CPU ops do not
-    # wait for it, so copies to the CPU must block. Copies to accelerators are stream-ordered.
+    # CPU ops do not wait for a non_blocking copy into CPU memory. They can read it before
+    # the data lands, or have a value they wrote to it (found_inf) overwritten when it does,
+    # so these copies must block. Copies to accelerators are stream-ordered.
     return device.type != "cpu"
 
 
@@ -336,7 +337,8 @@ class GradScaler:
             optimizer (torch.optim.Optimizer):  Optimizer that owns the gradients to be unscaled.
 
         .. note::
-            :meth:`unscale_` does not incur a CPU-GPU sync.
+            :meth:`unscale_` does not incur a CPU-GPU sync, unless the scale is on the GPU
+            and some of the gradients are on the CPU.
 
         .. warning::
             :meth:`unscale_` should only be called once per optimizer per :meth:`step` call,

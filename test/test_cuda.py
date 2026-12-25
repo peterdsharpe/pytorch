@@ -16018,29 +16018,39 @@ class TestCudaOptims(TestCase):
             if inject_inf:
                 weight.grad[0, 0] = float("inf")
             weight_before = weight.detach().clone()
-            torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay the copies
+            torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay step()'s copy
             scaler.step(opt)
+            # leave another value in the pinned memory that update()'s copy can reuse
+            weight.sum().item()
+            torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay update()'s copy
             scaler.update()
-        # the inf step was skipped and the scale backed off
+        # the inf step was skipped and the scale backed off once
         self.assertEqual(weight, weight_before)
         self.assertEqual(scaler.get_scale(), 2.0)
 
     @onlyCUDA
-    def test_grad_scaler_unscale_cpu_grad_with_cuda_scale(self, device):
-        # A loss scaled on CUDA puts the scale there, so unscale_() copies
-        # inv_scale to the CPU for a CPU parameter's gradient, and the CPU
-        # kernel reads it at once. A second scale keeps a stale copy of the
-        # first from passing by chance.
-        for init_scale in (2.0**7, 2.0**5):
-            cpu_weight = torch.ones(5, requires_grad=True)
-            cuda_weight = torch.ones(5, device="cuda", requires_grad=True)
-            opt = torch.optim.SGD([cpu_weight, cuda_weight], lr=0.1)
-            scaler = torch.amp.GradScaler(init_scale=init_scale)
+    def test_grad_scaler_cuda_scale_with_cpu_param(self, device):
+        # A loss scaled on CUDA puts the scale there, so step() copies inv_scale
+        # and found_inf to the CPU to unscale a CPU parameter's gradient. The CPU
+        # kernel reads both and writes found_inf at once.
+        cpu_weight = torch.ones(5, requires_grad=True)
+        cuda_weight = torch.ones(5, device="cuda", requires_grad=True)
+        opt = torch.optim.SGD([cpu_weight, cuda_weight], lr=0.1)
+        scaler = torch.amp.GradScaler(init_scale=4.0)
+        for inject_inf in (True, False):
+            opt.zero_grad()
             scaler.scale((cpu_weight.cuda() * cuda_weight).sum()).backward()
-            torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay the copy
-            scaler.unscale_(opt)
-            self.assertEqual(cpu_weight.grad, torch.ones(5))
-            self.assertEqual(cuda_weight.grad, torch.ones(5, device="cuda"))
+            if inject_inf:
+                cpu_weight.grad[0] = float("inf")
+            torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay the copies
+            scaler.step(opt)
+            scaler.update()
+        torch.cuda._sleep(int(50 * get_cycles_per_ms()))  # delay scale()'s copy
+        scaled_cpu_output = scaler.scale(torch.ones(()))
+        # the scale backed off once, and only the step with finite gradients ran
+        self.assertEqual(scaled_cpu_output, 2.0)
+        self.assertEqual(cpu_weight, torch.full((5,), 0.9))
+        self.assertEqual(cuda_weight, torch.full((5,), 0.9, device="cuda"))
 
     @onlyCUDA
     @unittest.skipIf(
